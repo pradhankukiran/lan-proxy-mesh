@@ -113,9 +113,12 @@ std::string frame_type_name(FrameType type) {
             return "CLOSE";
         case FrameType::Error:
             return "ERROR";
+        case FrameType::AuthChallenge:
+            return "AUTH_CHALLENGE";
+        case FrameType::AuthResponse:
+            return "AUTH_RESPONSE";
     }
     return "UNKNOWN";
 }
 
 }  // namespace lpm
-

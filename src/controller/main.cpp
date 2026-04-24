@@ -1,4 +1,5 @@
 #include "common/config.hpp"
+#include "common/crypto.hpp"
 #include "common/log.hpp"
 #include "common/net.hpp"
 #include "common/protocol.hpp"
@@ -38,7 +39,7 @@ struct Config {
     uint16_t control_port = 7000;
     std::string proxy_host = "127.0.0.1";
     uint16_t proxy_port = 8080;
-    std::string token = "dev-secret";
+    std::string secret = "dev-secret";
     std::string state_path = "mesh-controller.state";
     std::string initial_selected_worker;
 };
@@ -293,14 +294,9 @@ std::string make_open_payload(const std::string& host, uint16_t port) {
     return host + "\n" + std::to_string(port);
 }
 
-bool parse_hello(const std::string& payload, std::string* id, std::string* token) {
-    const auto sep = payload.find('\n');
-    if (sep == std::string::npos) {
-        return false;
-    }
-    *id = payload.substr(0, sep);
-    *token = payload.substr(sep + 1);
-    return !id->empty() && !token->empty();
+bool parse_hello(const std::string& payload, std::string* id) {
+    *id = trim_copy(payload);
+    return !id->empty();
 }
 
 class Controller {
@@ -515,11 +511,26 @@ void Controller::control_accept_loop() {
 
         auto hello = lpm::recv_frame(sock, &error);
         std::string node_id;
-        std::string token;
         if (!hello || hello->type != lpm::FrameType::Hello ||
-            !parse_hello(lpm::payload_text(hello->payload), &node_id, &token) ||
-            token != config_.token) {
+            !parse_hello(lpm::payload_text(hello->payload), &node_id)) {
             lpm::log_warn("controller", "worker_rejected", {{"peer", peer}});
+            lpm::close_socket(sock);
+            continue;
+        }
+
+        const auto nonce = lpm::random_hex(32, &error);
+        if (nonce.empty() ||
+            !lpm::send_frame(sock, {lpm::FrameType::AuthChallenge, lpm::kControlStream, lpm::text_payload(nonce)}, &error)) {
+            lpm::log_warn("controller", "auth_challenge_failed", {{"peer", peer}, {"error", error}});
+            lpm::close_socket(sock);
+            continue;
+        }
+
+        auto auth = lpm::recv_frame(sock, &error);
+        const auto expected = lpm::hmac_sha256_hex(config_.secret, node_id + "\n" + nonce);
+        if (!auth || auth->type != lpm::FrameType::AuthResponse ||
+            !lpm::constant_time_equals(lpm::payload_text(auth->payload), expected)) {
+            lpm::log_warn("controller", "worker_auth_failed", {{"peer", peer}, {"worker", node_id}});
             lpm::close_socket(sock);
             continue;
         }
@@ -816,7 +827,8 @@ void print_usage() {
     std::cout << "  --config path\n";
     std::cout << "  --control host:port\n";
     std::cout << "  --proxy host:port\n";
-    std::cout << "  --token token\n";
+    std::cout << "  --secret secret\n";
+    std::cout << "  --token token    legacy alias for --secret\n";
     std::cout << "  --state path\n";
     std::cout << "  --selected worker\n\n";
     std::cout << "default control: 0.0.0.0:7000\n";
@@ -852,7 +864,7 @@ Command detect_command(int argc, char** argv, int* first_option) {
 void print_resolved_config(const Config& config) {
     std::cout << "control=" << lpm::endpoint_to_string(config.control_host, config.control_port) << "\n";
     std::cout << "proxy=" << lpm::endpoint_to_string(config.proxy_host, config.proxy_port) << "\n";
-    std::cout << "token=(set)\n";
+    std::cout << "secret=(set)\n";
     std::cout << "state=" << config.state_path << "\n";
     if (!config.initial_selected_worker.empty()) {
         std::cout << "selected_worker=" << config.initial_selected_worker << "\n";
@@ -880,8 +892,10 @@ bool apply_controller_config(const lpm::ConfigFile& file, Config* config) {
         config->proxy_port = endpoint->second;
     }
 
-    if (const auto value = lpm::config_get(file, "token"); !value.empty()) {
-        config->token = value;
+    if (const auto value = lpm::config_get(file, "secret"); !value.empty()) {
+        config->secret = value;
+    } else if (const auto legacy = lpm::config_get(file, "token"); !legacy.empty()) {
+        config->secret = legacy;
     }
 
     if (const auto value = lpm::config_get(file, "state"); !value.empty()) {
@@ -954,10 +968,10 @@ bool parse_args(int argc, char** argv, Config* config) {
             }
             config->proxy_host = endpoint->first;
             config->proxy_port = endpoint->second;
-        } else if (arg == "--token") {
-            config->token = require_value(arg);
-            if (config->token.empty()) {
-                std::cerr << "--token cannot be empty\n";
+        } else if (arg == "--secret" || arg == "--token") {
+            config->secret = require_value(arg);
+            if (config->secret.empty()) {
+                std::cerr << arg << " cannot be empty\n";
                 return false;
             }
         } else if (arg == "--state") {

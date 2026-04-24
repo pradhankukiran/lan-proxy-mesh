@@ -4,8 +4,8 @@ control=0.0.0.0:7000
 # Local proxy exposed only to the Windows machine.
 proxy=127.0.0.1:8080
 
-# Shared secret for worker authentication.
-token=dev-secret
+# Shared secret for HMAC challenge-response worker authentication.
+secret=dev-secret
 
 # Persist the selected worker between controller restarts.
 state=mesh-controller.state

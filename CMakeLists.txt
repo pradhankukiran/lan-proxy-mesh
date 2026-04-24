@@ -7,16 +7,18 @@ set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_CXX_EXTENSIONS OFF)
 
 find_package(Threads REQUIRED)
+find_package(OpenSSL REQUIRED)
 
 add_library(lpm_common
     src/common/config.cpp
+    src/common/crypto.cpp
     src/common/log.cpp
     src/common/net.cpp
     src/common/protocol.cpp
 )
 
 target_include_directories(lpm_common PUBLIC src)
-target_link_libraries(lpm_common PUBLIC Threads::Threads)
+target_link_libraries(lpm_common PUBLIC Threads::Threads OpenSSL::Crypto)
 
 if(WIN32)
     target_link_libraries(lpm_common PUBLIC ws2_32)

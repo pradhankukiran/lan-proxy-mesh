@@ -18,6 +18,8 @@ enum class FrameType : uint8_t {
     Data = 6,
     Close = 7,
     Error = 8,
+    AuthChallenge = 9,
+    AuthResponse = 10,
 };
 
 struct Frame {
@@ -37,4 +39,3 @@ std::string payload_text(const std::vector<uint8_t>& payload);
 std::string frame_type_name(FrameType type);
 
 }  // namespace lpm
-

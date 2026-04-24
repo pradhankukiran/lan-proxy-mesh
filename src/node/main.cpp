@@ -1,4 +1,5 @@
 #include "common/config.hpp"
+#include "common/crypto.hpp"
 #include "common/log.hpp"
 #include "common/net.hpp"
 #include "common/protocol.hpp"
@@ -34,7 +35,7 @@ struct Config {
     std::string controller_host;
     uint16_t controller_port = 0;
     std::string id = "node-01";
-    std::string token = "dev-secret";
+    std::string secret = "dev-secret";
     std::set<std::string> allowlist;
 };
 
@@ -56,8 +57,8 @@ std::string trim_copy(const std::string& value) {
     return value.substr(start, end - start);
 }
 
-std::string make_hello_payload(const std::string& id, const std::string& token) {
-    return id + "\n" + token;
+std::string make_hello_payload(const std::string& id) {
+    return id;
 }
 
 bool parse_open_payload(const std::string& payload, std::string* host, uint16_t* port) {
@@ -129,7 +130,23 @@ bool Node::connect_once() {
         return false;
     }
 
-    if (!send({lpm::FrameType::Hello, lpm::kControlStream, lpm::text_payload(make_hello_payload(config_.id, config_.token))})) {
+    if (!send({lpm::FrameType::Hello, lpm::kControlStream, lpm::text_payload(make_hello_payload(config_.id))})) {
+        lpm::close_socket(sock_);
+        sock_ = lpm::invalid_socket;
+        return false;
+    }
+
+    auto challenge = lpm::recv_frame(sock_, &error);
+    if (!challenge || challenge->type != lpm::FrameType::AuthChallenge) {
+        lpm::log_error("node", "controller_auth_challenge_missing");
+        lpm::close_socket(sock_);
+        sock_ = lpm::invalid_socket;
+        return false;
+    }
+
+    const auto nonce = lpm::payload_text(challenge->payload);
+    const auto proof = lpm::hmac_sha256_hex(config_.secret, config_.id + "\n" + nonce);
+    if (!send({lpm::FrameType::AuthResponse, lpm::kControlStream, lpm::text_payload(proof)})) {
         lpm::close_socket(sock_);
         sock_ = lpm::invalid_socket;
         return false;
@@ -355,7 +372,8 @@ void print_usage() {
     std::cout << "  --config path\n";
     std::cout << "  --controller host:port\n";
     std::cout << "  --id node-id\n";
-    std::cout << "  --token token\n";
+    std::cout << "  --secret secret\n";
+    std::cout << "  --token token    legacy alias for --secret\n";
     std::cout << "  --allow host:port\n";
 }
 
@@ -388,7 +406,7 @@ Command detect_command(int argc, char** argv, int* first_option) {
 void print_resolved_config(const Config& config) {
     std::cout << "controller=" << lpm::endpoint_to_string(config.controller_host, config.controller_port) << "\n";
     std::cout << "id=" << config.id << "\n";
-    std::cout << "token=(set)\n";
+    std::cout << "secret=(set)\n";
     for (const auto& endpoint : config.allowlist) {
         std::cout << "allow=" << endpoint << "\n";
     }
@@ -409,8 +427,10 @@ bool apply_node_config(const lpm::ConfigFile& file, Config* config) {
         config->id = value;
     }
 
-    if (const auto value = lpm::config_get(file, "token"); !value.empty()) {
-        config->token = value;
+    if (const auto value = lpm::config_get(file, "secret"); !value.empty()) {
+        config->secret = value;
+    } else if (const auto legacy = lpm::config_get(file, "token"); !legacy.empty()) {
+        config->secret = legacy;
     }
 
     for (const auto& value : lpm::config_get_all(file, "allow")) {
@@ -482,10 +502,10 @@ bool parse_args(int argc, char** argv, Config* config) {
                 std::cerr << "--id cannot be empty\n";
                 return false;
             }
-        } else if (arg == "--token") {
-            config->token = require_value(arg);
-            if (config->token.empty()) {
-                std::cerr << "--token cannot be empty\n";
+        } else if (arg == "--secret" || arg == "--token") {
+            config->secret = require_value(arg);
+            if (config->secret.empty()) {
+                std::cerr << arg << " cannot be empty\n";
                 return false;
             }
         } else if (arg == "--allow") {

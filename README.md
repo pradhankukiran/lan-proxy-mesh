@@ -30,7 +30,7 @@ It is designed as a safe LAN systems-programming demo:
 ## Safety Model
 
 - The controller proxy binds to `127.0.0.1` by default.
-- Workers require a shared token.
+- Workers authenticate with HMAC challenge-response using a shared secret.
 - Workers deny every destination unless it appears in `--allow host:port`.
 - There is no stealth, persistence, wildcard allowlist, or unauthenticated open
   proxy mode.
@@ -58,7 +58,7 @@ so workers on the same Wi-Fi can reach it. The local proxy remains localhost
 only.
 
 ```powershell
-.\build\Release\mesh-controller.exe run --control 0.0.0.0:7000 --proxy 127.0.0.1:8080 --token dev-secret
+.\build\Release\mesh-controller.exe run --control 0.0.0.0:7000 --proxy 127.0.0.1:8080 --secret dev-secret
 ```
 
 You can also use config files:
@@ -71,7 +71,7 @@ On Ubuntu/WSL, start a worker. Replace `WINDOWS_IP` with the Windows machine's
 LAN IP.
 
 ```bash
-./build/mesh-node join --controller WINDOWS_IP:7000 --id ubuntu-01 --token dev-secret --allow example.com:80 --allow example.com:443
+./build/mesh-node join --controller WINDOWS_IP:7000 --id ubuntu-01 --secret dev-secret --allow example.com:80 --allow example.com:443
 ```
 
 Or:
@@ -133,7 +133,7 @@ from WSL through the default gateway:
 
 ```bash
 WINDOWS_IP=$(ip route show default | awk '{print $3}')
-./build/mesh-node --controller "$WINDOWS_IP:7000" --id wsl-01 --token dev-secret --allow example.com:80
+./build/mesh-node join --controller "$WINDOWS_IP:7000" --id wsl-01 --secret dev-secret --allow example.com:80
 ```
 
 ## Controller Commands
@@ -161,6 +161,8 @@ Message types:
 
 ```text
 HELLO
+AUTH_CHALLENGE
+AUTH_RESPONSE
 HELLO_OK
 HEARTBEAT
 OPEN
