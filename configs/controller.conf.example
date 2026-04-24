@@ -9,3 +9,7 @@ secret=dev-secret
 
 # Persist the selected worker between controller restarts.
 state=mesh-controller.state
+
+# Optional TLS for the controller-worker tunnel.
+# tls_cert=server.crt
+# tls_key=server.key

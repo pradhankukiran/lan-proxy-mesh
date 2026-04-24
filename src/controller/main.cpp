@@ -1,3 +1,4 @@
+#include "common/channel.hpp"
 #include "common/config.hpp"
 #include "common/crypto.hpp"
 #include "common/log.hpp"
@@ -42,6 +43,7 @@ struct Config {
     std::string secret = "dev-secret";
     std::string state_path = "mesh-controller.state";
     std::string initial_selected_worker;
+    lpm::TlsOptions tls;
 };
 
 struct ProxyStream {
@@ -59,8 +61,8 @@ class Controller;
 
 class WorkerSession : public std::enable_shared_from_this<WorkerSession> {
    public:
-    WorkerSession(Controller& owner, lpm::socket_t sock, std::string id)
-        : owner_(owner), sock_(sock), id_(std::move(id)) {}
+    WorkerSession(Controller& owner, std::unique_ptr<lpm::Channel> channel, std::string id)
+        : owner_(owner), channel_(std::move(channel)), id_(std::move(id)) {}
 
     const std::string& id() const { return id_; }
     bool alive() const { return alive_.load(); }
@@ -77,7 +79,7 @@ class WorkerSession : public std::enable_shared_from_this<WorkerSession> {
     std::shared_ptr<ProxyStream> find_stream(uint32_t stream_id);
 
     Controller& owner_;
-    lpm::socket_t sock_ = lpm::invalid_socket;
+    std::unique_ptr<lpm::Channel> channel_;
     std::string id_;
     std::atomic<bool> alive_{true};
     std::mutex send_mu_;
@@ -349,7 +351,7 @@ bool WorkerSession::send(const lpm::Frame& frame) {
     if (!alive_.load()) {
         return false;
     }
-    if (!lpm::send_frame(sock_, frame, &error)) {
+    if (!channel_->send_frame(frame, &error)) {
         lpm::log_error("controller", "worker_send_failed", {{"worker", id_}, {"error", error}});
         alive_.store(false);
         return false;
@@ -398,15 +400,15 @@ void WorkerSession::close_all_streams(const std::string& reason) {
 void WorkerSession::close() {
     const bool was_alive = alive_.exchange(false);
     if (was_alive) {
-        lpm::shutdown_socket(sock_);
-        lpm::close_socket(sock_);
+        channel_->shutdown();
+        channel_->close();
     }
 }
 
 void WorkerSession::read_loop() {
     while (alive_.load()) {
         std::string error;
-        auto frame = lpm::recv_frame(sock_, &error);
+        auto frame = channel_->recv_frame(&error);
         if (!frame) {
             if (alive_.load()) {
                 lpm::log_warn("controller", "worker_disconnected", {{"worker", id_}, {"error", error}});
@@ -491,6 +493,9 @@ bool Controller::start() {
 
     lpm::log_info("controller", "control_listening", {{"endpoint", lpm::endpoint_to_string(config_.control_host, config_.control_port)}});
     lpm::log_info("controller", "proxy_listening", {{"endpoint", lpm::endpoint_to_string(config_.proxy_host, config_.proxy_port)}});
+    if (config_.tls.enabled) {
+        lpm::log_info("controller", "tls_enabled", {{"cert", config_.tls.cert_path}});
+    }
 
     std::thread([this] { control_accept_loop(); }).detach();
     std::thread([this] { proxy_accept_loop(); }).detach();
@@ -509,33 +514,39 @@ void Controller::control_accept_loop() {
             continue;
         }
 
-        auto hello = lpm::recv_frame(sock, &error);
+        auto channel = lpm::Channel::server(sock, config_.tls, &error);
+        if (!channel) {
+            lpm::log_warn("controller", "worker_tls_failed", {{"peer", peer}, {"error", error}});
+            continue;
+        }
+
+        auto hello = channel->recv_frame(&error);
         std::string node_id;
         if (!hello || hello->type != lpm::FrameType::Hello ||
             !parse_hello(lpm::payload_text(hello->payload), &node_id)) {
             lpm::log_warn("controller", "worker_rejected", {{"peer", peer}});
-            lpm::close_socket(sock);
+            channel->close();
             continue;
         }
 
         const auto nonce = lpm::random_hex(32, &error);
         if (nonce.empty() ||
-            !lpm::send_frame(sock, {lpm::FrameType::AuthChallenge, lpm::kControlStream, lpm::text_payload(nonce)}, &error)) {
+            !channel->send_frame({lpm::FrameType::AuthChallenge, lpm::kControlStream, lpm::text_payload(nonce)}, &error)) {
             lpm::log_warn("controller", "auth_challenge_failed", {{"peer", peer}, {"error", error}});
-            lpm::close_socket(sock);
+            channel->close();
             continue;
         }
 
-        auto auth = lpm::recv_frame(sock, &error);
+        auto auth = channel->recv_frame(&error);
         const auto expected = lpm::hmac_sha256_hex(config_.secret, node_id + "\n" + nonce);
         if (!auth || auth->type != lpm::FrameType::AuthResponse ||
             !lpm::constant_time_equals(lpm::payload_text(auth->payload), expected)) {
             lpm::log_warn("controller", "worker_auth_failed", {{"peer", peer}, {"worker", node_id}});
-            lpm::close_socket(sock);
+            channel->close();
             continue;
         }
 
-        auto worker = std::make_shared<WorkerSession>(*this, sock, node_id);
+        auto worker = std::make_shared<WorkerSession>(*this, std::move(channel), node_id);
         {
             std::lock_guard<std::mutex> lock(workers_mu_);
             auto existing = workers_.find(node_id);
@@ -831,6 +842,8 @@ void print_usage() {
     std::cout << "  --token token    legacy alias for --secret\n";
     std::cout << "  --state path\n";
     std::cout << "  --selected worker\n\n";
+    std::cout << "  --tls-cert path\n";
+    std::cout << "  --tls-key path\n\n";
     std::cout << "default control: 0.0.0.0:7000\n";
     std::cout << "default proxy:   127.0.0.1:8080\n";
 }
@@ -866,6 +879,11 @@ void print_resolved_config(const Config& config) {
     std::cout << "proxy=" << lpm::endpoint_to_string(config.proxy_host, config.proxy_port) << "\n";
     std::cout << "secret=(set)\n";
     std::cout << "state=" << config.state_path << "\n";
+    std::cout << "tls=" << (config.tls.enabled ? "true" : "false") << "\n";
+    if (config.tls.enabled) {
+        std::cout << "tls_cert=" << config.tls.cert_path << "\n";
+        std::cout << "tls_key=" << config.tls.key_path << "\n";
+    }
     if (!config.initial_selected_worker.empty()) {
         std::cout << "selected_worker=" << config.initial_selected_worker << "\n";
     }
@@ -904,6 +922,16 @@ bool apply_controller_config(const lpm::ConfigFile& file, Config* config) {
 
     if (const auto value = lpm::config_get(file, "selected_worker"); !value.empty()) {
         config->initial_selected_worker = value;
+    }
+
+    if (const auto value = lpm::config_get(file, "tls_cert"); !value.empty()) {
+        config->tls.cert_path = value;
+        config->tls.enabled = true;
+    }
+
+    if (const auto value = lpm::config_get(file, "tls_key"); !value.empty()) {
+        config->tls.key_path = value;
+        config->tls.enabled = true;
     }
 
     return true;
@@ -982,11 +1010,21 @@ bool parse_args(int argc, char** argv, Config* config) {
                 std::cerr << "--selected cannot be empty\n";
                 return false;
             }
+        } else if (arg == "--tls-cert") {
+            config->tls.cert_path = require_value(arg);
+            config->tls.enabled = true;
+        } else if (arg == "--tls-key") {
+            config->tls.key_path = require_value(arg);
+            config->tls.enabled = true;
         } else {
             std::cerr << "unknown argument: " << arg << "\n";
             print_usage();
             return false;
         }
+    }
+    if (config->tls.enabled && (config->tls.cert_path.empty() || config->tls.key_path.empty())) {
+        std::cerr << "TLS requires both --tls-cert and --tls-key\n";
+        return false;
     }
     return true;
 }

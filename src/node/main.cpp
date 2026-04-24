@@ -1,3 +1,4 @@
+#include "common/channel.hpp"
 #include "common/config.hpp"
 #include "common/crypto.hpp"
 #include "common/log.hpp"
@@ -37,6 +38,7 @@ struct Config {
     std::string id = "node-01";
     std::string secret = "dev-secret";
     std::set<std::string> allowlist;
+    lpm::TlsOptions tls;
 };
 
 struct WorkerStream {
@@ -103,7 +105,7 @@ class Node {
     void remove_stream(uint32_t stream_id);
 
     Config config_;
-    lpm::socket_t sock_ = lpm::invalid_socket;
+    std::unique_ptr<lpm::Channel> channel_;
     std::atomic<bool> stopping_{false};
     std::atomic<bool> connected_{false};
     std::mutex send_mu_;
@@ -124,39 +126,45 @@ void install_signal_handlers() {
 
 bool Node::connect_once() {
     std::string error;
-    sock_ = lpm::connect_tcp(config_.controller_host, config_.controller_port, &error);
-    if (!lpm::socket_valid(sock_)) {
+    auto sock = lpm::connect_tcp(config_.controller_host, config_.controller_port, &error);
+    if (!lpm::socket_valid(sock)) {
         lpm::log_warn("node", "controller_connect_failed", {{"error", error}});
         return false;
     }
 
-    if (!send({lpm::FrameType::Hello, lpm::kControlStream, lpm::text_payload(make_hello_payload(config_.id))})) {
-        lpm::close_socket(sock_);
-        sock_ = lpm::invalid_socket;
+    channel_ = lpm::Channel::client(sock, config_.controller_host, config_.tls, &error);
+    if (!channel_) {
+        lpm::log_warn("node", "controller_tls_failed", {{"error", error}});
         return false;
     }
 
-    auto challenge = lpm::recv_frame(sock_, &error);
+    if (!send({lpm::FrameType::Hello, lpm::kControlStream, lpm::text_payload(make_hello_payload(config_.id))})) {
+        channel_->close();
+        channel_.reset();
+        return false;
+    }
+
+    auto challenge = channel_->recv_frame(&error);
     if (!challenge || challenge->type != lpm::FrameType::AuthChallenge) {
         lpm::log_error("node", "controller_auth_challenge_missing");
-        lpm::close_socket(sock_);
-        sock_ = lpm::invalid_socket;
+        channel_->close();
+        channel_.reset();
         return false;
     }
 
     const auto nonce = lpm::payload_text(challenge->payload);
     const auto proof = lpm::hmac_sha256_hex(config_.secret, config_.id + "\n" + nonce);
     if (!send({lpm::FrameType::AuthResponse, lpm::kControlStream, lpm::text_payload(proof)})) {
-        lpm::close_socket(sock_);
-        sock_ = lpm::invalid_socket;
+        channel_->close();
+        channel_.reset();
         return false;
     }
 
-    auto reply = lpm::recv_frame(sock_, &error);
+    auto reply = channel_->recv_frame(&error);
     if (!reply || reply->type != lpm::FrameType::HelloOk) {
         lpm::log_error("node", "controller_rejected_hello");
-        lpm::close_socket(sock_);
-        sock_ = lpm::invalid_socket;
+        channel_->close();
+        channel_.reset();
         return false;
     }
 
@@ -176,9 +184,11 @@ void Node::run() {
         session_loop();
         connected_.store(false);
         close_all_streams();
-        lpm::shutdown_socket(sock_);
-        lpm::close_socket(sock_);
-        sock_ = lpm::invalid_socket;
+        if (channel_) {
+            channel_->shutdown();
+            channel_->close();
+            channel_.reset();
+        }
         if (stopping_.load()) {
             break;
         }
@@ -193,15 +203,20 @@ void Node::request_stop() {
         return;
     }
     connected_.store(false);
-    lpm::shutdown_socket(sock_);
-    lpm::close_socket(sock_);
+    if (channel_) {
+        channel_->shutdown();
+        channel_->close();
+    }
     close_all_streams();
 }
 
 void Node::session_loop() {
     while (connected_.load()) {
         std::string error;
-        auto frame = lpm::recv_frame(sock_, &error);
+        if (!channel_) {
+            break;
+        }
+        auto frame = channel_->recv_frame(&error);
         if (!frame) {
             break;
         }
@@ -239,10 +254,10 @@ void Node::heartbeat_loop() {
 bool Node::send(const lpm::Frame& frame) {
     std::string error;
     std::lock_guard<std::mutex> lock(send_mu_);
-    if (!lpm::socket_valid(sock_)) {
+    if (!channel_ || !channel_->valid()) {
         return false;
     }
-    if (!lpm::send_frame(sock_, frame, &error)) {
+    if (!channel_->send_frame(frame, &error)) {
         lpm::log_error("node", "controller_send_failed", {{"error", error}});
         connected_.store(false);
         return false;
@@ -375,6 +390,9 @@ void print_usage() {
     std::cout << "  --secret secret\n";
     std::cout << "  --token token    legacy alias for --secret\n";
     std::cout << "  --allow host:port\n";
+    std::cout << "  --tls\n";
+    std::cout << "  --tls-ca path\n";
+    std::cout << "  --tls-insecure\n";
 }
 
 Command detect_command(int argc, char** argv, int* first_option) {
@@ -407,6 +425,13 @@ void print_resolved_config(const Config& config) {
     std::cout << "controller=" << lpm::endpoint_to_string(config.controller_host, config.controller_port) << "\n";
     std::cout << "id=" << config.id << "\n";
     std::cout << "secret=(set)\n";
+    std::cout << "tls=" << (config.tls.enabled ? "true" : "false") << "\n";
+    if (!config.tls.ca_path.empty()) {
+        std::cout << "tls_ca=" << config.tls.ca_path << "\n";
+    }
+    if (config.tls.insecure_skip_verify) {
+        std::cout << "tls_insecure=true\n";
+    }
     for (const auto& endpoint : config.allowlist) {
         std::cout << "allow=" << endpoint << "\n";
     }
@@ -440,6 +465,20 @@ bool apply_node_config(const lpm::ConfigFile& file, Config* config) {
             return false;
         }
         config->allowlist.insert(lpm::endpoint_to_string(endpoint->first, endpoint->second));
+    }
+
+    if (const auto value = lpm::config_get(file, "tls"); value == "true" || value == "1" || value == "yes") {
+        config->tls.enabled = true;
+    }
+
+    if (const auto value = lpm::config_get(file, "tls_ca"); !value.empty()) {
+        config->tls.ca_path = value;
+        config->tls.enabled = true;
+    }
+
+    if (const auto value = lpm::config_get(file, "tls_insecure"); value == "true" || value == "1" || value == "yes") {
+        config->tls.insecure_skip_verify = true;
+        config->tls.enabled = true;
     }
 
     return true;
@@ -515,6 +554,14 @@ bool parse_args(int argc, char** argv, Config* config) {
                 return false;
             }
             config->allowlist.insert(lpm::endpoint_to_string(endpoint->first, endpoint->second));
+        } else if (arg == "--tls") {
+            config->tls.enabled = true;
+        } else if (arg == "--tls-ca") {
+            config->tls.ca_path = require_value(arg);
+            config->tls.enabled = true;
+        } else if (arg == "--tls-insecure") {
+            config->tls.insecure_skip_verify = true;
+            config->tls.enabled = true;
         } else {
             std::cerr << "unknown argument: " << arg << "\n";
             print_usage();

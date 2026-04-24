@@ -10,3 +10,8 @@ secret=dev-secret
 # Repeat allow= for every exact target this worker may reach.
 allow=example.com:80
 allow=example.com:443
+
+# Optional TLS for the controller-worker tunnel.
+# tls=true
+# tls_ca=server.crt
+# tls_insecure=false

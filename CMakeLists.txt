@@ -10,6 +10,7 @@ find_package(Threads REQUIRED)
 find_package(OpenSSL REQUIRED)
 
 add_library(lpm_common
+    src/common/channel.cpp
     src/common/config.cpp
     src/common/crypto.cpp
     src/common/log.cpp
@@ -18,7 +19,7 @@ add_library(lpm_common
 )
 
 target_include_directories(lpm_common PUBLIC src)
-target_link_libraries(lpm_common PUBLIC Threads::Threads OpenSSL::Crypto)
+target_link_libraries(lpm_common PUBLIC Threads::Threads OpenSSL::SSL OpenSSL::Crypto)
 
 if(WIN32)
     target_link_libraries(lpm_common PUBLIC ws2_32)

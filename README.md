@@ -128,6 +128,34 @@ If Windows Firewall prompts you, allow inbound access for the controller control
 port, for example `7000`. Do not expose the local proxy port publicly; keep it
 bound to `127.0.0.1`.
 
+## Optional TLS
+
+The controller-worker tunnel can run over TLS. For a local LAN demo, create a
+self-signed certificate with a subjectAltName for your Windows LAN IP:
+
+```bash
+openssl req -x509 -newkey rsa:2048 -nodes \
+  -keyout server.key -out server.crt \
+  -subj "/CN=WINDOWS_IP" \
+  -addext "subjectAltName=IP:WINDOWS_IP,DNS:localhost" \
+  -days 30
+```
+
+Controller:
+
+```powershell
+.\build\Release\mesh-controller.exe run --control 0.0.0.0:7000 --proxy 127.0.0.1:8080 --secret dev-secret --tls-cert server.crt --tls-key server.key
+```
+
+Worker:
+
+```bash
+./build/mesh-node join --controller WINDOWS_IP:7000 --id ubuntu-01 --secret dev-secret --tls-ca server.crt --allow example.com:443
+```
+
+For quick self-signed testing you can use `--tls-insecure` on the worker, but
+prefer `--tls-ca server.crt` when demonstrating the project.
+
 For a WSL worker on the same Windows machine, the Windows host is often reachable
 from WSL through the default gateway:
 
