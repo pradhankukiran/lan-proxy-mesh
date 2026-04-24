@@ -1,0 +1,399 @@
+#include "common/net.hpp"
+#include "common/protocol.hpp"
+
+#include <atomic>
+#include <chrono>
+#include <cstdint>
+#include <iostream>
+#include <map>
+#include <memory>
+#include <mutex>
+#include <set>
+#include <sstream>
+#include <string>
+#include <thread>
+#include <vector>
+
+using namespace std::chrono_literals;
+
+namespace {
+
+struct Config {
+    std::string controller_host;
+    uint16_t controller_port = 0;
+    std::string id = "node-01";
+    std::string token = "dev-secret";
+    std::set<std::string> allowlist;
+};
+
+struct WorkerStream {
+    uint32_t id{};
+    lpm::socket_t target = lpm::invalid_socket;
+    std::atomic<bool> closed{false};
+};
+
+std::string trim_copy(const std::string& value) {
+    size_t start = 0;
+    while (start < value.size() && std::isspace(static_cast<unsigned char>(value[start]))) {
+        ++start;
+    }
+    size_t end = value.size();
+    while (end > start && std::isspace(static_cast<unsigned char>(value[end - 1]))) {
+        --end;
+    }
+    return value.substr(start, end - start);
+}
+
+std::string make_hello_payload(const std::string& id, const std::string& token) {
+    return id + "\n" + token;
+}
+
+bool parse_open_payload(const std::string& payload, std::string* host, uint16_t* port) {
+    const auto sep = payload.find('\n');
+    if (sep == std::string::npos) {
+        return false;
+    }
+    *host = payload.substr(0, sep);
+    int parsed = 0;
+    try {
+        parsed = std::stoi(payload.substr(sep + 1));
+    } catch (...) {
+        return false;
+    }
+    if (host->empty() || parsed <= 0 || parsed > 65535) {
+        return false;
+    }
+    *port = static_cast<uint16_t>(parsed);
+    return true;
+}
+
+class Node {
+   public:
+    explicit Node(Config config) : config_(std::move(config)) {}
+
+    void run();
+
+   private:
+    bool connect_once();
+    void session_loop();
+    void heartbeat_loop();
+    bool send(const lpm::Frame& frame);
+
+    void handle_open(const lpm::Frame& frame);
+    void handle_data(const lpm::Frame& frame);
+    void handle_close(uint32_t stream_id, bool notify_controller);
+    void target_reader(std::shared_ptr<WorkerStream> stream);
+    void close_all_streams();
+    std::shared_ptr<WorkerStream> find_stream(uint32_t stream_id);
+    void add_stream(const std::shared_ptr<WorkerStream>& stream);
+    void remove_stream(uint32_t stream_id);
+
+    Config config_;
+    lpm::socket_t sock_ = lpm::invalid_socket;
+    std::atomic<bool> connected_{false};
+    std::mutex send_mu_;
+    std::mutex streams_mu_;
+    std::map<uint32_t, std::shared_ptr<WorkerStream>> streams_;
+};
+
+bool Node::connect_once() {
+    std::string error;
+    sock_ = lpm::connect_tcp(config_.controller_host, config_.controller_port, &error);
+    if (!lpm::socket_valid(sock_)) {
+        std::cerr << "[node] connect failed: " << error << "\n";
+        return false;
+    }
+
+    if (!send({lpm::FrameType::Hello, lpm::kControlStream, lpm::text_payload(make_hello_payload(config_.id, config_.token))})) {
+        lpm::close_socket(sock_);
+        sock_ = lpm::invalid_socket;
+        return false;
+    }
+
+    auto reply = lpm::recv_frame(sock_, &error);
+    if (!reply || reply->type != lpm::FrameType::HelloOk) {
+        std::cerr << "[node] controller rejected hello\n";
+        lpm::close_socket(sock_);
+        sock_ = lpm::invalid_socket;
+        return false;
+    }
+
+    connected_.store(true);
+    std::cout << "[node] connected to controller as " << config_.id << "\n";
+    return true;
+}
+
+void Node::run() {
+    while (true) {
+        if (!connect_once()) {
+            std::this_thread::sleep_for(2s);
+            continue;
+        }
+
+        std::thread([this] { heartbeat_loop(); }).detach();
+        session_loop();
+        connected_.store(false);
+        close_all_streams();
+        lpm::shutdown_socket(sock_);
+        lpm::close_socket(sock_);
+        sock_ = lpm::invalid_socket;
+        std::cerr << "[node] disconnected; reconnecting soon\n";
+        std::this_thread::sleep_for(2s);
+    }
+}
+
+void Node::session_loop() {
+    while (connected_.load()) {
+        std::string error;
+        auto frame = lpm::recv_frame(sock_, &error);
+        if (!frame) {
+            break;
+        }
+
+        switch (frame->type) {
+            case lpm::FrameType::Open:
+                std::thread([this, frame = *frame] { handle_open(frame); }).detach();
+                break;
+            case lpm::FrameType::Data:
+                handle_data(*frame);
+                break;
+            case lpm::FrameType::Close:
+                handle_close(frame->stream_id, true);
+                break;
+            default:
+                send({lpm::FrameType::Error, frame->stream_id, lpm::text_payload("unsupported frame: " + lpm::frame_type_name(frame->type))});
+                break;
+        }
+    }
+}
+
+void Node::heartbeat_loop() {
+    while (connected_.load()) {
+        std::this_thread::sleep_for(5s);
+        if (!connected_.load()) {
+            break;
+        }
+        if (!send({lpm::FrameType::Heartbeat, lpm::kControlStream, lpm::text_payload("alive")})) {
+            connected_.store(false);
+            break;
+        }
+    }
+}
+
+bool Node::send(const lpm::Frame& frame) {
+    std::string error;
+    std::lock_guard<std::mutex> lock(send_mu_);
+    if (!lpm::socket_valid(sock_)) {
+        return false;
+    }
+    if (!lpm::send_frame(sock_, frame, &error)) {
+        std::cerr << "[node] send failed: " << error << "\n";
+        connected_.store(false);
+        return false;
+    }
+    return true;
+}
+
+void Node::handle_open(const lpm::Frame& frame) {
+    std::string host;
+    uint16_t port = 0;
+    if (!parse_open_payload(lpm::payload_text(frame.payload), &host, &port)) {
+        send({lpm::FrameType::Error, frame.stream_id, lpm::text_payload("invalid OPEN payload")});
+        return;
+    }
+
+    const std::string endpoint = lpm::endpoint_to_string(host, port);
+    if (config_.allowlist.find(endpoint) == config_.allowlist.end()) {
+        std::cout << "[node] denied stream " << frame.stream_id << " to " << endpoint << "\n";
+        send({lpm::FrameType::Error, frame.stream_id, lpm::text_payload("target not allowed: " + endpoint)});
+        return;
+    }
+
+    std::string error;
+    auto target = lpm::connect_tcp(host, port, &error);
+    if (!lpm::socket_valid(target)) {
+        send({lpm::FrameType::Error, frame.stream_id, lpm::text_payload("target connect failed: " + error)});
+        return;
+    }
+
+    auto stream = std::make_shared<WorkerStream>();
+    stream->id = frame.stream_id;
+    stream->target = target;
+    add_stream(stream);
+
+    std::cout << "[node] opened stream " << frame.stream_id << " to " << endpoint << "\n";
+    send({lpm::FrameType::OpenOk, frame.stream_id, lpm::text_payload("ok")});
+    std::thread([this, stream] { target_reader(stream); }).detach();
+}
+
+void Node::handle_data(const lpm::Frame& frame) {
+    auto stream = find_stream(frame.stream_id);
+    if (!stream || stream->closed.load()) {
+        send({lpm::FrameType::Error, frame.stream_id, lpm::text_payload("unknown stream")});
+        return;
+    }
+
+    std::string error;
+    if (!lpm::send_all(stream->target, frame.payload.data(), frame.payload.size(), &error)) {
+        handle_close(frame.stream_id, true);
+    }
+}
+
+void Node::handle_close(uint32_t stream_id, bool notify_controller) {
+    auto stream = find_stream(stream_id);
+    if (!stream) {
+        return;
+    }
+
+    if (!stream->closed.exchange(true)) {
+        lpm::shutdown_socket(stream->target);
+        lpm::close_socket(stream->target);
+        remove_stream(stream_id);
+        if (notify_controller) {
+            send({lpm::FrameType::Close, stream_id, {}});
+        }
+        std::cout << "[node] closed stream " << stream_id << "\n";
+    }
+}
+
+void Node::target_reader(std::shared_ptr<WorkerStream> stream) {
+    std::vector<uint8_t> buffer(32 * 1024);
+    while (!stream->closed.load() && connected_.load()) {
+        std::string error;
+        const int got = lpm::recv_some(stream->target, buffer.data(), buffer.size(), &error);
+        if (got <= 0) {
+            break;
+        }
+        std::vector<uint8_t> data(buffer.begin(), buffer.begin() + got);
+        if (!send({lpm::FrameType::Data, stream->id, std::move(data)})) {
+            break;
+        }
+    }
+
+    handle_close(stream->id, true);
+}
+
+void Node::close_all_streams() {
+    std::map<uint32_t, std::shared_ptr<WorkerStream>> copy;
+    {
+        std::lock_guard<std::mutex> lock(streams_mu_);
+        copy = streams_;
+        streams_.clear();
+    }
+    for (auto& [_, stream] : copy) {
+        if (!stream->closed.exchange(true)) {
+            lpm::shutdown_socket(stream->target);
+            lpm::close_socket(stream->target);
+        }
+    }
+}
+
+std::shared_ptr<WorkerStream> Node::find_stream(uint32_t stream_id) {
+    std::lock_guard<std::mutex> lock(streams_mu_);
+    auto it = streams_.find(stream_id);
+    if (it == streams_.end()) {
+        return {};
+    }
+    return it->second;
+}
+
+void Node::add_stream(const std::shared_ptr<WorkerStream>& stream) {
+    std::lock_guard<std::mutex> lock(streams_mu_);
+    streams_[stream->id] = stream;
+}
+
+void Node::remove_stream(uint32_t stream_id) {
+    std::lock_guard<std::mutex> lock(streams_mu_);
+    streams_.erase(stream_id);
+}
+
+void print_usage() {
+    std::cout << "usage: mesh-node --controller host:port --id node-id --token token --allow host:port [--allow host:port]\n";
+}
+
+bool parse_args(int argc, char** argv, Config* config) {
+    for (int i = 1; i < argc; ++i) {
+        const std::string arg = argv[i];
+        auto require_value = [&](const std::string& name) -> std::string {
+            if (i + 1 >= argc) {
+                std::cerr << "missing value for " << name << "\n";
+                return {};
+            }
+            return argv[++i];
+        };
+
+        if (arg == "--help" || arg == "-h") {
+            print_usage();
+            return false;
+        }
+        if (arg == "--controller") {
+            const auto endpoint = lpm::parse_host_port(require_value(arg));
+            if (!endpoint) {
+                std::cerr << "invalid --controller endpoint\n";
+                return false;
+            }
+            config->controller_host = endpoint->first;
+            config->controller_port = endpoint->second;
+        } else if (arg == "--id") {
+            config->id = require_value(arg);
+            if (config->id.empty()) {
+                std::cerr << "--id cannot be empty\n";
+                return false;
+            }
+        } else if (arg == "--token") {
+            config->token = require_value(arg);
+            if (config->token.empty()) {
+                std::cerr << "--token cannot be empty\n";
+                return false;
+            }
+        } else if (arg == "--allow") {
+            const auto endpoint = lpm::parse_host_port(require_value(arg));
+            if (!endpoint) {
+                std::cerr << "invalid --allow endpoint\n";
+                return false;
+            }
+            config->allowlist.insert(lpm::endpoint_to_string(endpoint->first, endpoint->second));
+        } else {
+            std::cerr << "unknown argument: " << arg << "\n";
+            print_usage();
+            return false;
+        }
+    }
+
+    if (config->controller_host.empty() || config->controller_port == 0) {
+        std::cerr << "--controller is required\n";
+        return false;
+    }
+
+    return true;
+}
+
+}  // namespace
+
+int main(int argc, char** argv) {
+    Config config;
+    if (!parse_args(argc, argv, &config)) {
+        return 1;
+    }
+
+    if (config.allowlist.empty()) {
+        std::cerr << "[node] warning: allowlist is empty; all proxy requests will be denied\n";
+    } else {
+        std::cout << "[node] allowed targets:\n";
+        for (const auto& endpoint : config.allowlist) {
+            std::cout << "  " << endpoint << "\n";
+        }
+    }
+
+    std::string error;
+    if (!lpm::net_init(&error)) {
+        std::cerr << error << "\n";
+        return 1;
+    }
+
+    Node node(config);
+    node.run();
+    lpm::net_cleanup();
+    return 0;
+}
+
