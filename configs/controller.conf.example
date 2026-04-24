@@ -7,3 +7,5 @@ proxy=127.0.0.1:8080
 # Shared secret for worker authentication.
 token=dev-secret
 
+# Persist the selected worker between controller restarts.
+state=mesh-controller.state

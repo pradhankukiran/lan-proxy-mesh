@@ -87,6 +87,10 @@ nodes
 use ubuntu-01
 ```
 
+The selected worker is saved in `mesh-controller.state` by default, so the
+controller remembers it on the next start. Use `--state path` to choose another
+state file or `--state ""` to disable persistence.
+
 Then configure a browser/app on Windows to use:
 
 ```text

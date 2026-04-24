@@ -10,6 +10,7 @@
 #include <cctype>
 #include <cstdint>
 #include <csignal>
+#include <fstream>
 #include <iostream>
 #include <map>
 #include <memory>
@@ -29,6 +30,8 @@ struct Config {
     std::string proxy_host = "127.0.0.1";
     uint16_t proxy_port = 8080;
     std::string token = "dev-secret";
+    std::string state_path = "mesh-controller.state";
+    std::string initial_selected_worker;
 };
 
 struct ProxyStream {
@@ -307,6 +310,8 @@ class Controller {
     void handle_proxy_client(lpm::socket_t client, std::string peer);
     void print_nodes();
     void set_selected_worker(const std::string& id);
+    void load_selected_worker();
+    void save_selected_worker(const std::string& id);
 
     Config config_;
     std::atomic<bool> running_{true};
@@ -464,6 +469,8 @@ void WorkerSession::read_loop() {
 }
 
 bool Controller::start() {
+    load_selected_worker();
+
     std::string error;
     control_listener_ = lpm::listen_tcp(config_.control_host, config_.control_port, 128, &error);
     if (!lpm::socket_valid(control_listener_)) {
@@ -519,6 +526,7 @@ void Controller::control_accept_loop() {
             workers_[node_id] = worker;
             if (selected_worker_.empty()) {
                 selected_worker_ = node_id;
+                save_selected_worker(node_id);
             }
         }
 
@@ -550,6 +558,7 @@ std::shared_ptr<WorkerSession> Controller::select_worker() {
         if (it != workers_.end() && it->second->alive()) {
             return it->second;
         }
+        return {};
     }
     for (auto& [_, worker] : workers_) {
         if (worker->alive()) {
@@ -708,7 +717,36 @@ void Controller::set_selected_worker(const std::string& id) {
         return;
     }
     selected_worker_ = id;
+    save_selected_worker(id);
     std::cout << "selected worker: " << selected_worker_ << "\n";
+}
+
+void Controller::load_selected_worker() {
+    selected_worker_ = config_.initial_selected_worker;
+
+    lpm::ConfigFile state;
+    std::string error;
+    if (!lpm::load_config_file(config_.state_path, &state, &error)) {
+        return;
+    }
+
+    if (const auto saved = lpm::config_get(state, "selected_worker"); !saved.empty()) {
+        selected_worker_ = saved;
+        lpm::log_info("controller", "selection_restored", {{"worker", selected_worker_}, {"state", config_.state_path}});
+    }
+}
+
+void Controller::save_selected_worker(const std::string& id) {
+    if (config_.state_path.empty()) {
+        return;
+    }
+
+    std::ofstream state(config_.state_path, std::ios::trunc);
+    if (!state) {
+        lpm::log_warn("controller", "selection_save_failed", {{"state", config_.state_path}});
+        return;
+    }
+    state << "selected_worker=" << id << "\n";
 }
 
 void Controller::command_loop() {
@@ -750,6 +788,7 @@ void Controller::command_loop() {
             std::cout << "control: " << lpm::endpoint_to_string(config_.control_host, config_.control_port) << "\n";
             std::cout << "proxy:   " << lpm::endpoint_to_string(config_.proxy_host, config_.proxy_port) << "\n";
             std::cout << "active:  " << (selected_worker_.empty() ? "(none)" : selected_worker_) << "\n";
+            std::cout << "state:   " << (config_.state_path.empty() ? "(disabled)" : config_.state_path) << "\n";
         } else if (command == "quit" || command == "exit") {
             request_stop();
             break;
@@ -760,7 +799,7 @@ void Controller::command_loop() {
 }
 
 void print_usage() {
-    std::cout << "usage: mesh-controller [--config path] [--control host:port] [--proxy host:port] [--token token]\n";
+    std::cout << "usage: mesh-controller [--config path] [--control host:port] [--proxy host:port] [--token token] [--state path] [--selected worker]\n";
     std::cout << "default control: 0.0.0.0:7000\n";
     std::cout << "default proxy:   127.0.0.1:8080\n";
 }
@@ -788,6 +827,14 @@ bool apply_controller_config(const lpm::ConfigFile& file, Config* config) {
 
     if (const auto value = lpm::config_get(file, "token"); !value.empty()) {
         config->token = value;
+    }
+
+    if (const auto value = lpm::config_get(file, "state"); !value.empty()) {
+        config->state_path = value;
+    }
+
+    if (const auto value = lpm::config_get(file, "selected_worker"); !value.empty()) {
+        config->initial_selected_worker = value;
     }
 
     return true;
@@ -854,6 +901,14 @@ bool parse_args(int argc, char** argv, Config* config) {
             config->token = require_value(arg);
             if (config->token.empty()) {
                 std::cerr << "--token cannot be empty\n";
+                return false;
+            }
+        } else if (arg == "--state") {
+            config->state_path = require_value(arg);
+        } else if (arg == "--selected") {
+            config->initial_selected_worker = require_value(arg);
+            if (config->initial_selected_worker.empty()) {
+                std::cerr << "--selected cannot be empty\n";
                 return false;
             }
         } else {
