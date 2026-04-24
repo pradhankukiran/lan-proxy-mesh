@@ -1,3 +1,4 @@
+#include "common/log.hpp"
 #include "common/net.hpp"
 #include "common/protocol.hpp"
 
@@ -338,7 +339,7 @@ bool WorkerSession::send(const lpm::Frame& frame) {
         return false;
     }
     if (!lpm::send_frame(sock_, frame, &error)) {
-        std::cerr << "[controller] send to worker " << id_ << " failed: " << error << "\n";
+        lpm::log_error("controller", "worker_send_failed", {{"worker", id_}, {"error", error}});
         alive_.store(false);
         return false;
     }
@@ -397,7 +398,7 @@ void WorkerSession::read_loop() {
         auto frame = lpm::recv_frame(sock_, &error);
         if (!frame) {
             if (alive_.load()) {
-                std::cerr << "[controller] worker " << id_ << " disconnected: " << error << "\n";
+                lpm::log_warn("controller", "worker_disconnected", {{"worker", id_}, {"error", error}});
             }
             break;
         }
@@ -465,18 +466,18 @@ bool Controller::start() {
     std::string error;
     control_listener_ = lpm::listen_tcp(config_.control_host, config_.control_port, 128, &error);
     if (!lpm::socket_valid(control_listener_)) {
-        std::cerr << "[controller] control listen failed: " << error << "\n";
+        lpm::log_error("controller", "control_listen_failed", {{"error", error}});
         return false;
     }
 
     proxy_listener_ = lpm::listen_tcp(config_.proxy_host, config_.proxy_port, 128, &error);
     if (!lpm::socket_valid(proxy_listener_)) {
-        std::cerr << "[controller] proxy listen failed: " << error << "\n";
+        lpm::log_error("controller", "proxy_listen_failed", {{"error", error}});
         return false;
     }
 
-    std::cout << "[controller] control listening on " << lpm::endpoint_to_string(config_.control_host, config_.control_port) << "\n";
-    std::cout << "[controller] local proxy listening on " << lpm::endpoint_to_string(config_.proxy_host, config_.proxy_port) << "\n";
+    lpm::log_info("controller", "control_listening", {{"endpoint", lpm::endpoint_to_string(config_.control_host, config_.control_port)}});
+    lpm::log_info("controller", "proxy_listening", {{"endpoint", lpm::endpoint_to_string(config_.proxy_host, config_.proxy_port)}});
 
     std::thread([this] { control_accept_loop(); }).detach();
     std::thread([this] { proxy_accept_loop(); }).detach();
@@ -490,7 +491,7 @@ void Controller::control_accept_loop() {
         auto sock = lpm::accept_tcp(control_listener_, &peer, &error);
         if (!lpm::socket_valid(sock)) {
             if (running_.load()) {
-                std::cerr << "[controller] accept worker failed: " << error << "\n";
+                lpm::log_error("controller", "worker_accept_failed", {{"error", error}});
             }
             continue;
         }
@@ -501,7 +502,7 @@ void Controller::control_accept_loop() {
         if (!hello || hello->type != lpm::FrameType::Hello ||
             !parse_hello(lpm::payload_text(hello->payload), &node_id, &token) ||
             token != config_.token) {
-            std::cerr << "[controller] rejected worker from " << peer << "\n";
+            lpm::log_warn("controller", "worker_rejected", {{"peer", peer}});
             lpm::close_socket(sock);
             continue;
         }
@@ -521,7 +522,7 @@ void Controller::control_accept_loop() {
         }
 
         worker->send({lpm::FrameType::HelloOk, lpm::kControlStream, lpm::text_payload("ok")});
-        std::cout << "[controller] worker online: " << node_id << " from " << peer << "\n";
+        lpm::log_info("controller", "worker_online", {{"worker", node_id}, {"peer", peer}});
         worker->start();
     }
 }
@@ -533,7 +534,7 @@ void Controller::proxy_accept_loop() {
         auto client = lpm::accept_tcp(proxy_listener_, &peer, &error);
         if (!lpm::socket_valid(client)) {
             if (running_.load()) {
-                std::cerr << "[controller] accept proxy client failed: " << error << "\n";
+                lpm::log_error("controller", "proxy_accept_failed", {{"error", error}});
             }
             continue;
         }
@@ -625,8 +626,13 @@ void Controller::handle_proxy_client(lpm::socket_t client, std::string peer) {
     stream->client = client;
     worker->register_stream(stream);
 
-    std::cout << "[controller] " << peer << " -> stream " << stream_id << " via " << worker->id()
-              << " to " << lpm::endpoint_to_string(request.host, request.port) << "\n";
+    lpm::log_info(
+        "controller",
+        "stream_open",
+        {{"peer", peer},
+         {"stream", std::to_string(stream_id)},
+         {"worker", worker->id()},
+         {"target", lpm::endpoint_to_string(request.host, request.port)}});
 
     if (!worker->send({lpm::FrameType::Open, stream_id, lpm::text_payload(make_open_payload(request.host, request.port))})) {
         worker->unregister_stream(stream_id);

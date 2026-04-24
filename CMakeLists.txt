@@ -9,6 +9,7 @@ set(CMAKE_CXX_EXTENSIONS OFF)
 find_package(Threads REQUIRED)
 
 add_library(lpm_common
+    src/common/log.cpp
     src/common/net.cpp
     src/common/protocol.cpp
 )
@@ -29,4 +30,3 @@ add_executable(mesh-node
     src/node/main.cpp
 )
 target_link_libraries(mesh-node PRIVATE lpm_common)
-

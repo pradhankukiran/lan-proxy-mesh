@@ -1,3 +1,4 @@
+#include "common/log.hpp"
 #include "common/net.hpp"
 #include "common/protocol.hpp"
 
@@ -114,7 +115,7 @@ bool Node::connect_once() {
     std::string error;
     sock_ = lpm::connect_tcp(config_.controller_host, config_.controller_port, &error);
     if (!lpm::socket_valid(sock_)) {
-        std::cerr << "[node] connect failed: " << error << "\n";
+        lpm::log_warn("node", "controller_connect_failed", {{"error", error}});
         return false;
     }
 
@@ -126,14 +127,14 @@ bool Node::connect_once() {
 
     auto reply = lpm::recv_frame(sock_, &error);
     if (!reply || reply->type != lpm::FrameType::HelloOk) {
-        std::cerr << "[node] controller rejected hello\n";
+        lpm::log_error("node", "controller_rejected_hello");
         lpm::close_socket(sock_);
         sock_ = lpm::invalid_socket;
         return false;
     }
 
     connected_.store(true);
-    std::cout << "[node] connected to controller as " << config_.id << "\n";
+    lpm::log_info("node", "controller_connected", {{"node", config_.id}});
     return true;
 }
 
@@ -154,7 +155,7 @@ void Node::run() {
         if (stopping_.load()) {
             break;
         }
-        std::cerr << "[node] disconnected; reconnecting soon\n";
+        lpm::log_warn("node", "controller_disconnected_reconnecting");
         std::this_thread::sleep_for(2s);
     }
 }
@@ -215,7 +216,7 @@ bool Node::send(const lpm::Frame& frame) {
         return false;
     }
     if (!lpm::send_frame(sock_, frame, &error)) {
-        std::cerr << "[node] send failed: " << error << "\n";
+        lpm::log_error("node", "controller_send_failed", {{"error", error}});
         connected_.store(false);
         return false;
     }
@@ -232,7 +233,7 @@ void Node::handle_open(const lpm::Frame& frame) {
 
     const std::string endpoint = lpm::endpoint_to_string(host, port);
     if (config_.allowlist.find(endpoint) == config_.allowlist.end()) {
-        std::cout << "[node] denied stream " << frame.stream_id << " to " << endpoint << "\n";
+        lpm::log_warn("node", "target_denied", {{"stream", std::to_string(frame.stream_id)}, {"target", endpoint}});
         send({lpm::FrameType::Error, frame.stream_id, lpm::text_payload("target not allowed: " + endpoint)});
         return;
     }
@@ -249,7 +250,7 @@ void Node::handle_open(const lpm::Frame& frame) {
     stream->target = target;
     add_stream(stream);
 
-    std::cout << "[node] opened stream " << frame.stream_id << " to " << endpoint << "\n";
+    lpm::log_info("node", "stream_opened", {{"stream", std::to_string(frame.stream_id)}, {"target", endpoint}});
     send({lpm::FrameType::OpenOk, frame.stream_id, lpm::text_payload("ok")});
     std::thread([this, stream] { target_reader(stream); }).detach();
 }
@@ -280,7 +281,7 @@ void Node::handle_close(uint32_t stream_id, bool notify_controller) {
         if (notify_controller) {
             send({lpm::FrameType::Close, stream_id, {}});
         }
-        std::cout << "[node] closed stream " << stream_id << "\n";
+        lpm::log_info("node", "stream_closed", {{"stream", std::to_string(stream_id)}});
     }
 }
 
@@ -407,11 +408,11 @@ int main(int argc, char** argv) {
     }
 
     if (config.allowlist.empty()) {
-        std::cerr << "[node] warning: allowlist is empty; all proxy requests will be denied\n";
+        lpm::log_warn("node", "allowlist_empty");
     } else {
-        std::cout << "[node] allowed targets:\n";
+        lpm::log_info("node", "allowlist_loaded", {{"targets", std::to_string(config.allowlist.size())}});
         for (const auto& endpoint : config.allowlist) {
-            std::cout << "  " << endpoint << "\n";
+            lpm::log_info("node", "allow_target", {{"target", endpoint}});
         }
     }
 
