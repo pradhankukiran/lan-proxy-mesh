@@ -7,6 +7,7 @@
 #include <condition_variable>
 #include <cctype>
 #include <cstdint>
+#include <csignal>
 #include <iostream>
 #include <map>
 #include <memory>
@@ -294,6 +295,7 @@ class Controller {
 
     bool start();
     void command_loop();
+    void request_stop();
     std::shared_ptr<WorkerSession> select_worker();
     void remove_worker(const std::string& id);
 
@@ -313,6 +315,17 @@ class Controller {
     std::string selected_worker_;
     std::atomic<uint32_t> next_stream_id_{1};
 };
+
+std::atomic<bool> g_stop_requested{false};
+
+void handle_signal(int) {
+    g_stop_requested.store(true);
+}
+
+void install_signal_handlers() {
+    std::signal(SIGINT, handle_signal);
+    std::signal(SIGTERM, handle_signal);
+}
 
 void WorkerSession::start() {
     std::thread([self = shared_from_this()] { self->read_loop(); }).detach();
@@ -559,6 +572,30 @@ void Controller::remove_worker(const std::string& id) {
     }
 }
 
+void Controller::request_stop() {
+    const bool was_running = running_.exchange(false);
+    if (!was_running) {
+        return;
+    }
+
+    lpm::shutdown_socket(control_listener_);
+    lpm::shutdown_socket(proxy_listener_);
+    lpm::close_socket(control_listener_);
+    lpm::close_socket(proxy_listener_);
+
+    std::map<std::string, std::shared_ptr<WorkerSession>> workers;
+    {
+        std::lock_guard<std::mutex> lock(workers_mu_);
+        workers.swap(workers_);
+        selected_worker_.clear();
+    }
+
+    for (auto& [_, worker] : workers) {
+        worker->close();
+        worker->close_all_streams("controller shutting down");
+    }
+}
+
 void Controller::handle_proxy_client(lpm::socket_t client, std::string peer) {
     std::string header;
     std::vector<uint8_t> leftover;
@@ -707,11 +744,7 @@ void Controller::command_loop() {
             std::cout << "proxy:   " << lpm::endpoint_to_string(config_.proxy_host, config_.proxy_port) << "\n";
             std::cout << "active:  " << (selected_worker_.empty() ? "(none)" : selected_worker_) << "\n";
         } else if (command == "quit" || command == "exit") {
-            running_.store(false);
-            lpm::shutdown_socket(control_listener_);
-            lpm::shutdown_socket(proxy_listener_);
-            lpm::close_socket(control_listener_);
-            lpm::close_socket(proxy_listener_);
+            request_stop();
             break;
         } else {
             std::cout << "unknown command: " << command << "\n";
@@ -774,6 +807,8 @@ bool parse_args(int argc, char** argv, Config* config) {
 }  // namespace
 
 int main(int argc, char** argv) {
+    install_signal_handlers();
+
     Config config;
     if (!parse_args(argc, argv, &config)) {
         return 1;
@@ -791,7 +826,19 @@ int main(int argc, char** argv) {
         return 1;
     }
 
+    std::thread signal_watcher([&controller] {
+        while (!g_stop_requested.load()) {
+            std::this_thread::sleep_for(100ms);
+        }
+        controller.request_stop();
+    });
+
     controller.command_loop();
+    controller.request_stop();
+    g_stop_requested.store(true);
+    if (signal_watcher.joinable()) {
+        signal_watcher.join();
+    }
     lpm::net_cleanup();
     return 0;
 }

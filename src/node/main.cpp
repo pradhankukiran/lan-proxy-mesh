@@ -4,6 +4,7 @@
 #include <atomic>
 #include <chrono>
 #include <cstdint>
+#include <csignal>
 #include <iostream>
 #include <map>
 #include <memory>
@@ -72,6 +73,7 @@ class Node {
     explicit Node(Config config) : config_(std::move(config)) {}
 
     void run();
+    void request_stop();
 
    private:
     bool connect_once();
@@ -90,11 +92,23 @@ class Node {
 
     Config config_;
     lpm::socket_t sock_ = lpm::invalid_socket;
+    std::atomic<bool> stopping_{false};
     std::atomic<bool> connected_{false};
     std::mutex send_mu_;
     std::mutex streams_mu_;
     std::map<uint32_t, std::shared_ptr<WorkerStream>> streams_;
 };
+
+std::atomic<bool> g_stop_requested{false};
+
+void handle_signal(int) {
+    g_stop_requested.store(true);
+}
+
+void install_signal_handlers() {
+    std::signal(SIGINT, handle_signal);
+    std::signal(SIGTERM, handle_signal);
+}
 
 bool Node::connect_once() {
     std::string error;
@@ -124,7 +138,7 @@ bool Node::connect_once() {
 }
 
 void Node::run() {
-    while (true) {
+    while (!stopping_.load()) {
         if (!connect_once()) {
             std::this_thread::sleep_for(2s);
             continue;
@@ -137,9 +151,23 @@ void Node::run() {
         lpm::shutdown_socket(sock_);
         lpm::close_socket(sock_);
         sock_ = lpm::invalid_socket;
+        if (stopping_.load()) {
+            break;
+        }
         std::cerr << "[node] disconnected; reconnecting soon\n";
         std::this_thread::sleep_for(2s);
     }
+}
+
+void Node::request_stop() {
+    const bool was_stopping = stopping_.exchange(true);
+    if (was_stopping) {
+        return;
+    }
+    connected_.store(false);
+    lpm::shutdown_socket(sock_);
+    lpm::close_socket(sock_);
+    close_all_streams();
 }
 
 void Node::session_loop() {
@@ -371,6 +399,8 @@ bool parse_args(int argc, char** argv, Config* config) {
 }  // namespace
 
 int main(int argc, char** argv) {
+    install_signal_handlers();
+
     Config config;
     if (!parse_args(argc, argv, &config)) {
         return 1;
@@ -392,8 +422,18 @@ int main(int argc, char** argv) {
     }
 
     Node node(config);
+    std::thread signal_watcher([&node] {
+        while (!g_stop_requested.load()) {
+            std::this_thread::sleep_for(100ms);
+        }
+        node.request_stop();
+    });
     node.run();
+    node.request_stop();
+    g_stop_requested.store(true);
+    if (signal_watcher.joinable()) {
+        signal_watcher.join();
+    }
     lpm::net_cleanup();
     return 0;
 }
-
