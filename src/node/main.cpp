@@ -1,3 +1,4 @@
+#include "common/config.hpp"
 #include "common/log.hpp"
 #include "common/net.hpp"
 #include "common/protocol.hpp"
@@ -337,10 +338,65 @@ void Node::remove_stream(uint32_t stream_id) {
 }
 
 void print_usage() {
-    std::cout << "usage: mesh-node --controller host:port --id node-id --token token --allow host:port [--allow host:port]\n";
+    std::cout << "usage: mesh-node [--config path] --controller host:port --id node-id --token token --allow host:port [--allow host:port]\n";
+}
+
+bool apply_node_config(const lpm::ConfigFile& file, Config* config) {
+    if (const auto value = lpm::config_get(file, "controller"); !value.empty()) {
+        const auto endpoint = lpm::parse_host_port(value);
+        if (!endpoint) {
+            std::cerr << "invalid config controller endpoint\n";
+            return false;
+        }
+        config->controller_host = endpoint->first;
+        config->controller_port = endpoint->second;
+    }
+
+    if (const auto value = lpm::config_get(file, "id"); !value.empty()) {
+        config->id = value;
+    }
+
+    if (const auto value = lpm::config_get(file, "token"); !value.empty()) {
+        config->token = value;
+    }
+
+    for (const auto& value : lpm::config_get_all(file, "allow")) {
+        const auto endpoint = lpm::parse_host_port(value);
+        if (!endpoint) {
+            std::cerr << "invalid config allow endpoint: " << value << "\n";
+            return false;
+        }
+        config->allowlist.insert(lpm::endpoint_to_string(endpoint->first, endpoint->second));
+    }
+
+    return true;
+}
+
+bool load_config_arg(int argc, char** argv, Config* config) {
+    for (int i = 1; i < argc; ++i) {
+        const std::string arg = argv[i];
+        if (arg == "--config") {
+            if (i + 1 >= argc) {
+                std::cerr << "missing value for --config\n";
+                return false;
+            }
+            lpm::ConfigFile file;
+            std::string error;
+            if (!lpm::load_config_file(argv[i + 1], &file, &error)) {
+                std::cerr << error << "\n";
+                return false;
+            }
+            return apply_node_config(file, config);
+        }
+    }
+    return true;
 }
 
 bool parse_args(int argc, char** argv, Config* config) {
+    if (!load_config_arg(argc, argv, config)) {
+        return false;
+    }
+
     for (int i = 1; i < argc; ++i) {
         const std::string arg = argv[i];
         auto require_value = [&](const std::string& name) -> std::string {
@@ -355,7 +411,9 @@ bool parse_args(int argc, char** argv, Config* config) {
             print_usage();
             return false;
         }
-        if (arg == "--controller") {
+        if (arg == "--config") {
+            (void)require_value(arg);
+        } else if (arg == "--controller") {
             const auto endpoint = lpm::parse_host_port(require_value(arg));
             if (!endpoint) {
                 std::cerr << "invalid --controller endpoint\n";

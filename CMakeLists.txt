@@ -9,6 +9,7 @@ set(CMAKE_CXX_EXTENSIONS OFF)
 find_package(Threads REQUIRED)
 
 add_library(lpm_common
+    src/common/config.cpp
     src/common/log.cpp
     src/common/net.cpp
     src/common/protocol.cpp

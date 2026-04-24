@@ -1,0 +1,13 @@
+# Windows controller LAN address.
+controller=192.168.1.50:7000
+
+# Worker identity shown by the controller.
+id=ubuntu-01
+
+# Shared secret for worker authentication.
+token=dev-secret
+
+# Repeat allow= for every exact target this worker may reach.
+allow=example.com:80
+allow=example.com:443
+

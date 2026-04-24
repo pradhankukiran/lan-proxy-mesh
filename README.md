@@ -61,11 +61,23 @@ only.
 .\build\Release\mesh-controller.exe --control 0.0.0.0:7000 --proxy 127.0.0.1:8080 --token dev-secret
 ```
 
+You can also use config files:
+
+```powershell
+.\build\Release\mesh-controller.exe --config configs\controller.conf.example
+```
+
 On Ubuntu/WSL, start a worker. Replace `WINDOWS_IP` with the Windows machine's
 LAN IP.
 
 ```bash
 ./build/mesh-node --controller WINDOWS_IP:7000 --id ubuntu-01 --token dev-secret --allow example.com:80 --allow example.com:443
+```
+
+Or:
+
+```bash
+./build/mesh-node --config configs/node.conf.example
 ```
 
 In the controller console:

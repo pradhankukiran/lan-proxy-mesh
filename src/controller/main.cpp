@@ -1,3 +1,4 @@
+#include "common/config.hpp"
 #include "common/log.hpp"
 #include "common/net.hpp"
 #include "common/protocol.hpp"
@@ -759,12 +760,64 @@ void Controller::command_loop() {
 }
 
 void print_usage() {
-    std::cout << "usage: mesh-controller [--control host:port] [--proxy host:port] [--token token]\n";
+    std::cout << "usage: mesh-controller [--config path] [--control host:port] [--proxy host:port] [--token token]\n";
     std::cout << "default control: 0.0.0.0:7000\n";
     std::cout << "default proxy:   127.0.0.1:8080\n";
 }
 
+bool apply_controller_config(const lpm::ConfigFile& file, Config* config) {
+    if (const auto value = lpm::config_get(file, "control"); !value.empty()) {
+        const auto endpoint = lpm::parse_host_port(value);
+        if (!endpoint) {
+            std::cerr << "invalid config control endpoint\n";
+            return false;
+        }
+        config->control_host = endpoint->first;
+        config->control_port = endpoint->second;
+    }
+
+    if (const auto value = lpm::config_get(file, "proxy"); !value.empty()) {
+        const auto endpoint = lpm::parse_host_port(value);
+        if (!endpoint) {
+            std::cerr << "invalid config proxy endpoint\n";
+            return false;
+        }
+        config->proxy_host = endpoint->first;
+        config->proxy_port = endpoint->second;
+    }
+
+    if (const auto value = lpm::config_get(file, "token"); !value.empty()) {
+        config->token = value;
+    }
+
+    return true;
+}
+
+bool load_config_arg(int argc, char** argv, Config* config) {
+    for (int i = 1; i < argc; ++i) {
+        const std::string arg = argv[i];
+        if (arg == "--config") {
+            if (i + 1 >= argc) {
+                std::cerr << "missing value for --config\n";
+                return false;
+            }
+            lpm::ConfigFile file;
+            std::string error;
+            if (!lpm::load_config_file(argv[i + 1], &file, &error)) {
+                std::cerr << error << "\n";
+                return false;
+            }
+            return apply_controller_config(file, config);
+        }
+    }
+    return true;
+}
+
 bool parse_args(int argc, char** argv, Config* config) {
+    if (!load_config_arg(argc, argv, config)) {
+        return false;
+    }
+
     for (int i = 1; i < argc; ++i) {
         const std::string arg = argv[i];
         auto require_value = [&](const std::string& name) -> std::string {
@@ -779,7 +832,9 @@ bool parse_args(int argc, char** argv, Config* config) {
             print_usage();
             return false;
         }
-        if (arg == "--control") {
+        if (arg == "--config") {
+            (void)require_value(arg);
+        } else if (arg == "--control") {
             const auto endpoint = lpm::parse_host_port(require_value(arg));
             if (!endpoint) {
                 std::cerr << "invalid --control endpoint\n";
