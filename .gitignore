@@ -1,0 +1,9 @@
+build/
+out/
+*.user
+*.suo
+*.vcxproj*
+*.ninja*
+*.log
+*.exe
+
