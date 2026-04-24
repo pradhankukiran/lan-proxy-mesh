@@ -24,6 +24,15 @@ using namespace std::chrono_literals;
 
 namespace {
 
+constexpr const char* kVersion = "0.1.0";
+
+enum class Command {
+    Run,
+    ShowConfig,
+    Help,
+    Version,
+};
+
 struct Config {
     std::string control_host = "0.0.0.0";
     uint16_t control_port = 7000;
@@ -799,9 +808,55 @@ void Controller::command_loop() {
 }
 
 void print_usage() {
-    std::cout << "usage: mesh-controller [--config path] [--control host:port] [--proxy host:port] [--token token] [--state path] [--selected worker]\n";
+    std::cout << "usage:\n";
+    std::cout << "  mesh-controller run [options]\n";
+    std::cout << "  mesh-controller show-config [options]\n";
+    std::cout << "  mesh-controller version\n\n";
+    std::cout << "options:\n";
+    std::cout << "  --config path\n";
+    std::cout << "  --control host:port\n";
+    std::cout << "  --proxy host:port\n";
+    std::cout << "  --token token\n";
+    std::cout << "  --state path\n";
+    std::cout << "  --selected worker\n\n";
     std::cout << "default control: 0.0.0.0:7000\n";
     std::cout << "default proxy:   127.0.0.1:8080\n";
+}
+
+Command detect_command(int argc, char** argv, int* first_option) {
+    *first_option = 1;
+    if (argc < 2) {
+        return Command::Run;
+    }
+
+    const std::string arg = argv[1];
+    if (arg == "run") {
+        *first_option = 2;
+        return Command::Run;
+    }
+    if (arg == "show-config") {
+        *first_option = 2;
+        return Command::ShowConfig;
+    }
+    if (arg == "version" || arg == "--version") {
+        *first_option = 2;
+        return Command::Version;
+    }
+    if (arg == "help" || arg == "--help" || arg == "-h") {
+        *first_option = 2;
+        return Command::Help;
+    }
+    return Command::Run;
+}
+
+void print_resolved_config(const Config& config) {
+    std::cout << "control=" << lpm::endpoint_to_string(config.control_host, config.control_port) << "\n";
+    std::cout << "proxy=" << lpm::endpoint_to_string(config.proxy_host, config.proxy_port) << "\n";
+    std::cout << "token=(set)\n";
+    std::cout << "state=" << config.state_path << "\n";
+    if (!config.initial_selected_worker.empty()) {
+        std::cout << "selected_worker=" << config.initial_selected_worker << "\n";
+    }
 }
 
 bool apply_controller_config(const lpm::ConfigFile& file, Config* config) {
@@ -840,8 +895,8 @@ bool apply_controller_config(const lpm::ConfigFile& file, Config* config) {
     return true;
 }
 
-bool load_config_arg(int argc, char** argv, Config* config) {
-    for (int i = 1; i < argc; ++i) {
+bool load_config_arg(int argc, char** argv, int first_option, Config* config) {
+    for (int i = first_option; i < argc; ++i) {
         const std::string arg = argv[i];
         if (arg == "--config") {
             if (i + 1 >= argc) {
@@ -861,11 +916,13 @@ bool load_config_arg(int argc, char** argv, Config* config) {
 }
 
 bool parse_args(int argc, char** argv, Config* config) {
-    if (!load_config_arg(argc, argv, config)) {
+    int first_option = 1;
+    (void)detect_command(argc, argv, &first_option);
+    if (!load_config_arg(argc, argv, first_option, config)) {
         return false;
     }
 
-    for (int i = 1; i < argc; ++i) {
+    for (int i = first_option; i < argc; ++i) {
         const std::string arg = argv[i];
         auto require_value = [&](const std::string& name) -> std::string {
             if (i + 1 >= argc) {
@@ -925,9 +982,25 @@ bool parse_args(int argc, char** argv, Config* config) {
 int main(int argc, char** argv) {
     install_signal_handlers();
 
+    int first_option = 1;
+    const Command command = detect_command(argc, argv, &first_option);
+    if (command == Command::Help) {
+        print_usage();
+        return 0;
+    }
+    if (command == Command::Version) {
+        std::cout << "mesh-controller " << kVersion << "\n";
+        return 0;
+    }
+
     Config config;
     if (!parse_args(argc, argv, &config)) {
         return 1;
+    }
+
+    if (command == Command::ShowConfig) {
+        print_resolved_config(config);
+        return 0;
     }
 
     std::string error;

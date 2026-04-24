@@ -21,6 +21,15 @@ using namespace std::chrono_literals;
 
 namespace {
 
+constexpr const char* kVersion = "0.1.0";
+
+enum class Command {
+    Join,
+    ShowConfig,
+    Help,
+    Version,
+};
+
 struct Config {
     std::string controller_host;
     uint16_t controller_port = 0;
@@ -338,7 +347,51 @@ void Node::remove_stream(uint32_t stream_id) {
 }
 
 void print_usage() {
-    std::cout << "usage: mesh-node [--config path] --controller host:port --id node-id --token token --allow host:port [--allow host:port]\n";
+    std::cout << "usage:\n";
+    std::cout << "  mesh-node join [options]\n";
+    std::cout << "  mesh-node show-config [options]\n";
+    std::cout << "  mesh-node version\n\n";
+    std::cout << "options:\n";
+    std::cout << "  --config path\n";
+    std::cout << "  --controller host:port\n";
+    std::cout << "  --id node-id\n";
+    std::cout << "  --token token\n";
+    std::cout << "  --allow host:port\n";
+}
+
+Command detect_command(int argc, char** argv, int* first_option) {
+    *first_option = 1;
+    if (argc < 2) {
+        return Command::Join;
+    }
+
+    const std::string arg = argv[1];
+    if (arg == "join") {
+        *first_option = 2;
+        return Command::Join;
+    }
+    if (arg == "show-config") {
+        *first_option = 2;
+        return Command::ShowConfig;
+    }
+    if (arg == "version" || arg == "--version") {
+        *first_option = 2;
+        return Command::Version;
+    }
+    if (arg == "help" || arg == "--help" || arg == "-h") {
+        *first_option = 2;
+        return Command::Help;
+    }
+    return Command::Join;
+}
+
+void print_resolved_config(const Config& config) {
+    std::cout << "controller=" << lpm::endpoint_to_string(config.controller_host, config.controller_port) << "\n";
+    std::cout << "id=" << config.id << "\n";
+    std::cout << "token=(set)\n";
+    for (const auto& endpoint : config.allowlist) {
+        std::cout << "allow=" << endpoint << "\n";
+    }
 }
 
 bool apply_node_config(const lpm::ConfigFile& file, Config* config) {
@@ -372,8 +425,8 @@ bool apply_node_config(const lpm::ConfigFile& file, Config* config) {
     return true;
 }
 
-bool load_config_arg(int argc, char** argv, Config* config) {
-    for (int i = 1; i < argc; ++i) {
+bool load_config_arg(int argc, char** argv, int first_option, Config* config) {
+    for (int i = first_option; i < argc; ++i) {
         const std::string arg = argv[i];
         if (arg == "--config") {
             if (i + 1 >= argc) {
@@ -393,11 +446,13 @@ bool load_config_arg(int argc, char** argv, Config* config) {
 }
 
 bool parse_args(int argc, char** argv, Config* config) {
-    if (!load_config_arg(argc, argv, config)) {
+    int first_option = 1;
+    (void)detect_command(argc, argv, &first_option);
+    if (!load_config_arg(argc, argv, first_option, config)) {
         return false;
     }
 
-    for (int i = 1; i < argc; ++i) {
+    for (int i = first_option; i < argc; ++i) {
         const std::string arg = argv[i];
         auto require_value = [&](const std::string& name) -> std::string {
             if (i + 1 >= argc) {
@@ -460,9 +515,25 @@ bool parse_args(int argc, char** argv, Config* config) {
 int main(int argc, char** argv) {
     install_signal_handlers();
 
+    int first_option = 1;
+    const Command command = detect_command(argc, argv, &first_option);
+    if (command == Command::Help) {
+        print_usage();
+        return 0;
+    }
+    if (command == Command::Version) {
+        std::cout << "mesh-node " << kVersion << "\n";
+        return 0;
+    }
+
     Config config;
     if (!parse_args(argc, argv, &config)) {
         return 1;
+    }
+
+    if (command == Command::ShowConfig) {
+        print_resolved_config(config);
+        return 0;
     }
 
     if (config.allowlist.empty()) {
